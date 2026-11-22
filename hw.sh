@@ -3,8 +3,25 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-BOOT=kafka1:9092
-kbin() { docker compose exec -T kafka1 "/opt/kafka/bin/$1" --bootstrap-server "$BOOT" "${@:2}"; }
+# CLI-утилиты Kafka запускаем внутри первого работающего брокера: в экспериментах
+# с остановкой брокеров любой из них может быть выключен.
+running_broker() {
+  local b
+  for b in kafka1 kafka2 kafka3; do
+    if [ -n "$(docker compose ps --status running -q "$b" 2>/dev/null)" ]; then
+      echo "$b"
+      return 0
+    fi
+  done
+  echo 'нет запущенных брокеров Kafka' >&2
+  return 1
+}
+
+kbin() {
+  local b
+  b=$(running_broker)
+  docker compose exec -T "$b" "/opt/kafka/bin/$1" --bootstrap-server "$b:9092" "${@:2}"
+}
 
 case "${1:-help}" in
   up)        docker compose up -d --build ;;
