@@ -28,8 +28,10 @@ def producer_config(bootstrap: str) -> dict:
 
 def message_key(event: Event, key_mode: str) -> bytes | None:
     """Ключ сообщения: от него зависит, в какую партицию попадёт событие."""
-    # TODO(студент): ключ при KEY_MODE=user_id и при KEY_MODE=none.
-    return None
+    # При KEY_MODE="user_id" события одного пользователя должны попадать в одну партицию,
+    # чтобы их можно было обрабатывать в порядке seq. При KEY_MODE="none" ключа нет,
+    # и события могут попасть в разные партиции, поэтому порядок seq нарушается.
+    return bytes(event.user_id, 'utf-8') if key_mode == 'user_id' else None
 
 
 def make_delivery_callback(stats: Stats):
