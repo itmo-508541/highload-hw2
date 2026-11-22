@@ -18,7 +18,10 @@ def consumer_config(bootstrap: str, group_id: str, pod_name: str) -> dict:
         # Те же таймауты, что в seminar-06: падение пода группа заметит примерно через 6 с
         'session.timeout.ms': 6000,
         'heartbeat.interval.ms': 2000,
-        # TODO
+        # TODO(студент): стратегия коммита оффсетов (часть 3).
+        #   - автокоммит выключен, оффсет коммитится только после успешной записи в sink;
+        #   - auto.offset.reset выбран осознанно (почему именно такое значение?).
+        #   Посмотрите consumer() в seminar-06/app/kafka_demo.py и опыт `kafka commit`.
     }
 
 
@@ -40,7 +43,7 @@ class EventsProcessor:
         bootstrap = env_str('KAFKA_BOOTSTRAP')
         self.consumer = Consumer(consumer_config(bootstrap, env_str('GROUP_ID'), self.pod_name))
         self.sink = Sink(env_str('DATABASE_URL'))
-        # TODO
+        # TODO(студент): для отправки ядовитых событий в DLT понадобится продюсер.
         self.dlt_producer = None
         # Наблюдаемость: первое сообщение каждой партиции после назначения
         # показывает, с какого оффсета возобновилась обработка.
@@ -59,7 +62,7 @@ class EventsProcessor:
 
     def on_revoke(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
         say('rebalance.revoked', pod=self.pod_name, partitions=[p.partition for p in partitions])
-        # TODO
+        # TODO(студент): при ребалансе перед отдачей партиций уже обработанные
         #   оффсеты должны быть закоммичены (часть 3).
 
     def on_lost(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
@@ -74,7 +77,7 @@ class EventsProcessor:
             say('consumer.resumed', pod=self.pod_name, partition=msg.partition(),
                 offset=msg.offset(), user_id=event.user_id, seq=event.seq)
 
-        # TODO
+        # TODO(студент): повторы и dead letter topic (часть 3).
         #   Сейчас ядовитое событие роняет под. Нужно: не более MAX_ATTEMPTS попыток,
         #   затем отправить событие в DLT (в заголовках — причина ошибки и исходные
         #   topic/partition/offset) и закоммитить оффсет, чтобы партиция не стояла.
@@ -86,7 +89,7 @@ class EventsProcessor:
         if not inserted:
             self.duplicates += 1
 
-        # TODO
+        # TODO(студент): коммит оффсета после успешной записи в sink (часть 3).
 
         self.processed += 1
         self.last_offsets[msg.partition()] = msg.offset()

@@ -16,7 +16,13 @@ create_topic() {
     --topic "$name" --partitions "$partitions" --replication-factor "$rf" "$@"
 }
 
-# TODO
+# TODO(студент): создайте топики events и events.dlt.
+#   Параметры (число партиций, replication factor, конфиги топика) берите из
+#   условия задания, но сформулируйте для себя, зачем нужен каждый из них.
+#   Конфиг топика передаётся так: create_topic NAME P RF --config key=value
+#
+# create_topic events      ...
+# create_topic events.dlt  ...
 
 echo "--- topics ---"
 "$KT" --bootstrap-server "$BOOTSTRAP" --describe --exclude-internal

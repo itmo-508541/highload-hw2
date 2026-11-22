@@ -20,13 +20,15 @@ def producer_config(bootstrap: str) -> dict:
     return {
         'bootstrap.servers': bootstrap,
         'client.id': f'producer-{env_int("PRODUCER_ID")}',
-        # TODO
+        # TODO(студент): настройки надёжности из условия (часть 2).
+        #   Какие ключи librdkafka за это отвечают, см. seminar-06/app/kafka_demo.py,
+        #   функция producer(). Подумайте, что каждая из них даёт и чем вы за это платите.
     }
 
 
 def message_key(event: Event, key_mode: str) -> bytes | None:
     """Ключ сообщения: от него зависит, в какую партицию попадёт событие."""
-    # TODO
+    # TODO(студент): ключ при KEY_MODE=user_id и при KEY_MODE=none.
     return None
 
 
@@ -37,7 +39,7 @@ def make_delivery_callback(stats: Stats):
             stats.delivered += 1
             return
         stats.failed += 1
-        # TODO
+        # TODO(студент): ошибки отправки не должны теряться молча (часть 2).
         #   Что полезно записать в лог, чтобы потом сопоставить с verify?
     return on_delivery
 
@@ -94,6 +96,8 @@ def run() -> None:
             next_stats = time.monotonic() + STATS_EVERY_SEC
         stop.wait(interval)
 
-    # TODO
+    # TODO(студент): при остановке пода (SIGTERM) все буферизованные сообщения
+    #   должны быть досланы (часть 2). Сейчас всё, что лежит в буфере клиента,
+    #   теряется при выходе. Залогируйте, сколько сообщений осталось недосланным.
     say('producer.stopped', produced=stats.produced, delivered=stats.delivered,
         failed=stats.failed, in_queue=len(producer))
