@@ -1,0 +1,122 @@
+"""Под-консьюмер группы events-processor: читает events, «обрабатывает» и пишет в sink."""
+import time
+
+from confluent_kafka import Consumer, Message, TopicPartition
+
+from .common import StopFlag, env_int, env_str, say
+from .events import Event, PoisonEventError
+from .sink import ProcessedRecord, Sink
+
+STATS_EVERY_SEC = 5.0
+
+
+def consumer_config(bootstrap: str, group_id: str, pod_name: str) -> dict:
+    return {
+        'bootstrap.servers': bootstrap,
+        'group.id': group_id,
+        'client.id': pod_name,
+        # Те же таймауты, что в seminar-06: падение пода группа заметит примерно через 6 с
+        'session.timeout.ms': 6000,
+        'heartbeat.interval.ms': 2000,
+        # TODO
+    }
+
+
+def process(event: Event, delay_ms: int) -> None:
+    """Эмуляция работы: ждём PROCESSING_DELAY_MS; ядовитое событие всегда падает."""
+    time.sleep(delay_ms / 1000)
+    if event.is_poison:
+        raise PoisonEventError(f'poison event {event.event_id}')
+
+
+class EventsProcessor:
+    def __init__(self) -> None:
+        self.stop = StopFlag()
+        self.pod_name = env_str('POD_NAME')
+        self.topic = env_str('EVENTS_TOPIC', 'events')
+        self.dlt_topic = env_str('DLT_TOPIC', 'events.dlt')
+        self.delay_ms = env_int('PROCESSING_DELAY_MS', 50)
+        self.max_attempts = env_int('MAX_ATTEMPTS', 3)
+        bootstrap = env_str('KAFKA_BOOTSTRAP')
+        self.consumer = Consumer(consumer_config(bootstrap, env_str('GROUP_ID'), self.pod_name))
+        self.sink = Sink(env_str('DATABASE_URL'))
+        # TODO
+        self.dlt_producer = None
+        # Наблюдаемость: первое сообщение каждой партиции после назначения
+        # показывает, с какого оффсета возобновилась обработка.
+        self.first_after_assign: set[int] = set()
+        self.processed = 0
+        self.duplicates = 0
+        self.last_offsets: dict[int, int] = {}
+
+    # --- ребаланс --------------------------------------------------------------
+    def on_assign(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
+        ids = [p.partition for p in partitions]
+        self.first_after_assign = set(ids)
+        committed = consumer.committed(partitions, timeout=10)
+        say('rebalance.assigned', pod=self.pod_name, partitions=ids,
+            committed={p.partition: p.offset for p in committed})
+
+    def on_revoke(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
+        say('rebalance.revoked', pod=self.pod_name, partitions=[p.partition for p in partitions])
+        # TODO
+        #   оффсеты должны быть закоммичены (часть 3).
+
+    def on_lost(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
+        # Партиции отобраны без нормального ребаланса (например, сессия истекла).
+        say('rebalance.lost', pod=self.pod_name, partitions=[p.partition for p in partitions])
+
+    # --- обработка одного сообщения ----------------------------------------------
+    def handle(self, msg: Message) -> None:
+        event = Event.from_json(msg.value())
+        if msg.partition() in self.first_after_assign:
+            self.first_after_assign.discard(msg.partition())
+            say('consumer.resumed', pod=self.pod_name, partition=msg.partition(),
+                offset=msg.offset(), user_id=event.user_id, seq=event.seq)
+
+        # TODO
+        #   Сейчас ядовитое событие роняет под. Нужно: не более MAX_ATTEMPTS попыток,
+        #   затем отправить событие в DLT (в заголовках — причина ошибки и исходные
+        #   topic/partition/offset) и закоммитить оффсет, чтобы партиция не стояла.
+        process(event, self.delay_ms)
+
+        inserted = self.sink.write(ProcessedRecord(event=event, consumer_pod=self.pod_name,
+                                                   topic=msg.topic(), partition=msg.partition(),
+                                                   offset=msg.offset()))
+        if not inserted:
+            self.duplicates += 1
+
+        # TODO
+
+        self.processed += 1
+        self.last_offsets[msg.partition()] = msg.offset()
+
+    # --- главный цикл ------------------------------------------------------------
+    def run(self) -> None:
+        self.consumer.subscribe([self.topic], on_assign=self.on_assign,
+                                on_revoke=self.on_revoke, on_lost=self.on_lost)
+        say('consumer.started', pod=self.pod_name, topic=self.topic,
+            processing_delay_ms=self.delay_ms)
+        next_stats = time.monotonic() + STATS_EVERY_SEC
+        try:
+            while not self.stop.stopped:
+                msg = self.consumer.poll(1.0)
+                if msg is not None:
+                    if msg.error():
+                        say('consumer.error', pod=self.pod_name, error=str(msg.error()))
+                    else:
+                        self.handle(msg)
+                if time.monotonic() >= next_stats:
+                    say('consumer.stats', pod=self.pod_name, processed=self.processed,
+                        duplicates=self.duplicates, last_offsets=self.last_offsets)
+                    next_stats = time.monotonic() + STATS_EVERY_SEC
+        finally:
+            # close() выходит из группы штатно: остальные поды получают партиции сразу,
+            # не дожидаясь session.timeout.ms (в отличие от kill -9).
+            say('consumer.stopping', pod=self.pod_name, processed=self.processed)
+            self.consumer.close()
+            self.sink.close()
+
+
+def run() -> None:
+    EventsProcessor().run()

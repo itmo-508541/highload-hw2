@@ -1,0 +1,99 @@
+"""Под-продюсер: генерирует события с заданной скоростью и пишет их в топик events."""
+import time
+
+from confluent_kafka import KafkaError, Message, Producer
+
+from .common import StopFlag, env_float, env_int, env_str, say
+from .events import Event, EventGenerator
+
+STATS_EVERY_SEC = 5.0
+
+
+class Stats:
+    def __init__(self) -> None:
+        self.produced = 0     # отдано в produce() (лежит в буфере клиента или уже отправлено)
+        self.delivered = 0    # подтверждено брокером
+        self.failed = 0       # окончательная ошибка доставки
+
+
+def producer_config(bootstrap: str) -> dict:
+    return {
+        'bootstrap.servers': bootstrap,
+        'client.id': f'producer-{env_int("PRODUCER_ID")}',
+        # TODO
+    }
+
+
+def message_key(event: Event, key_mode: str) -> bytes | None:
+    """Ключ сообщения: от него зависит, в какую партицию попадёт событие."""
+    # TODO
+    return None
+
+
+def make_delivery_callback(stats: Stats):
+    def on_delivery(err: KafkaError | None, msg: Message) -> None:
+        # Вызывается из producer.poll()/flush() для каждого сообщения.
+        if err is None:
+            stats.delivered += 1
+            return
+        stats.failed += 1
+        # TODO
+        #   Что полезно записать в лог, чтобы потом сопоставить с verify?
+    return on_delivery
+
+
+def produce_with_backpressure(producer: Producer, stop: StopFlag, topic: str, event: Event,
+                              key: bytes | None, on_delivery) -> bool:
+    """produce(), который ждёт, пока в локальной очереди клиента появится место.
+
+    Очередь переполняется, например, когда брокеры недоступны. Возвращает False,
+    если пришёл сигнал остановки раньше, чем событие удалось поставить в очередь.
+    """
+    while True:
+        try:
+            producer.produce(topic, key=key, value=event.to_json(), on_delivery=on_delivery)
+            return True
+        except BufferError:
+            say('producer.queue_full', in_queue=len(producer))
+            producer.poll(0.5)
+            if stop.stopped:
+                return False
+
+
+def run() -> None:
+    stop = StopFlag()
+    bootstrap = env_str('KAFKA_BOOTSTRAP')
+    topic = env_str('EVENTS_TOPIC', 'events')
+    key_mode = env_str('KEY_MODE', 'user_id')
+    if key_mode not in ('user_id', 'none'):
+        raise ValueError(f'KEY_MODE must be user_id or none, got {key_mode!r}')
+    rate = env_float('EVENTS_PER_SEC', 10)
+    generator = EventGenerator(producer_id=env_int('PRODUCER_ID'),
+                               users=env_int('USERS_PER_PRODUCER', 20),
+                               poison_rate=env_float('POISON_RATE', 0.02))
+
+    stats = Stats()
+    producer = Producer(producer_config(bootstrap))
+    on_delivery = make_delivery_callback(stats)
+    say('producer.started', topic=topic, key_mode=key_mode, events_per_sec=rate,
+        users=generator.user_ids[:3] + ['...'])
+
+    interval = 1.0 / rate
+    next_stats = time.monotonic() + STATS_EVERY_SEC
+    while not stop.stopped:
+        event = generator.next_event()
+        if not produce_with_backpressure(producer, stop, topic, event,
+                                         message_key(event, key_mode), on_delivery):
+            break
+        stats.produced += 1
+        producer.poll(0)  # обслужить колбэки доставки, не блокируясь
+
+        if time.monotonic() >= next_stats:
+            say('producer.stats', produced=stats.produced, delivered=stats.delivered,
+                failed=stats.failed, in_queue=len(producer))
+            next_stats = time.monotonic() + STATS_EVERY_SEC
+        stop.wait(interval)
+
+    # TODO
+    say('producer.stopped', produced=stats.produced, delivered=stats.delivered,
+        failed=stats.failed, in_queue=len(producer))
