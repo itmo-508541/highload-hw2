@@ -16,13 +16,14 @@ create_topic() {
     --topic "$name" --partitions "$partitions" --replication-factor "$rf" "$@"
 }
 
-# TODO(студент): создайте топики events и events.dlt.
-#   Параметры (число партиций, replication factor, конфиги топика) берите из
-#   условия задания, но сформулируйте для себя, зачем нужен каждый из них.
-#   Конфиг топика передаётся так: create_topic NAME P RF --config key=value
-#
-# create_topic events      ...
-# create_topic events.dlt  ...
+# 3 партиции, replication factor 3, min.insync.replicas=2
+# - minISR=1 не подходит, потому что при падении этого брокера после записи, обработка и чтение событий будет блокироваться.
+# - minISR=2 защищает от остановки партиции в момент падения после подтверждения записи, а не от остановки вообще.
+# - minISR=3 не подходит, потому что при падении одного брокера запись событий будет блокироваться.
+create_topic events     3 3 --config min.insync.replicas=2
+# 3 партиции, replication factor 3, min.insync.replicas=2
+# - тоже самое нужно сделать и для dead letter.
+create_topic events.dlt 3 3 --config min.insync.replicas=2
 
 echo "--- topics ---"
 "$KT" --bootstrap-server "$BOOTSTRAP" --describe --exclude-internal
