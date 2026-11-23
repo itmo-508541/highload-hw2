@@ -20,9 +20,18 @@ def producer_config(bootstrap: str) -> dict:
     return {
         'bootstrap.servers': bootstrap,
         'client.id': f'producer-{env_int("PRODUCER_ID")}',
-        # TODO(студент): настройки надёжности из условия (часть 2).
-        #   Какие ключи librdkafka за это отвечают, см. seminar-06/app/kafka_demo.py,
-        #   функция producer(). Подумайте, что каждая из них даёт и чем вы за это платите.
+        # сообщение дойдёт до всех реплик из ISR.
+        # платим временем ожидания подтверждения от всех реплик.
+        'acks': 'all',
+        # брокер не принимает пачки "из будущего", если предыдущая ещё не пришла.
+        # отбрасывает повторно присланные пачки.
+        # платим задержкой на стороне брокера, если предыдущая пачка ещё не принята.
+        'enable.idempotence': True,
+        # срок, после которого сообщение признаётся недоставленным.
+        # чем меньше таймаут, тем меньше памяти нужно на хранение сообщений у продьюсера.
+        # чем меньше таймаут, тем меньше сообщений перед восстановлением брокера будет доставлено.
+        # нет правильного значения, нужно подбирать под конкретную нагрузку и брокеры. оставлю по умолчанию.
+        # 'delivery.timeout.ms': 30000,
     }
 
 
@@ -41,8 +50,16 @@ def make_delivery_callback(stats: Stats):
             stats.delivered += 1
             return
         stats.failed += 1
-        # TODO(студент): ошибки отправки не должны теряться молча (часть 2).
-        #   Что полезно записать в лог, чтобы потом сопоставить с verify?
+
+        # `err.code()`, `err.name()`, `str(err)`, `err.retriable()`
+        # `msg.topic()`, `msg.partition()`, `msg.key()`, `msg.value()`
+        event = Event.from_json(msg.value())
+        say(
+            'producer.delivery_failed',
+            code=err.code(), error=err.name(),
+            event_id=event.event_id, user_id=event.user_id, seq=event.seq, 
+            partition=msg.partition(), topic=msg.topic(), 
+        )
     return on_delivery
 
 
@@ -98,8 +115,7 @@ def run() -> None:
             next_stats = time.monotonic() + STATS_EVERY_SEC
         stop.wait(interval)
 
-    # TODO(студент): при остановке пода (SIGTERM) все буферизованные сообщения
-    #   должны быть досланы (часть 2). Сейчас всё, что лежит в буфере клиента,
-    #   теряется при выходе. Залогируйте, сколько сообщений осталось недосланным.
+    producer.flush(20)
+
     say('producer.stopped', produced=stats.produced, delivered=stats.delivered,
         failed=stats.failed, in_queue=len(producer))
