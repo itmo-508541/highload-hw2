@@ -1,7 +1,7 @@
 """Под-консьюмер группы events-processor: читает events, «обрабатывает» и пишет в sink."""
 import time
 
-from confluent_kafka import Consumer, KafkaError, Message, TopicPartition
+from confluent_kafka import Consumer, KafkaError, KafkaException, Message, TopicPartition
 
 from .common import StopFlag, env_int, env_str, say
 from .events import Event, PoisonEventError
@@ -22,6 +22,7 @@ def consumer_config(bootstrap: str, group_id: str, pod_name: str) -> dict:
         'enable.auto.commit': False,
         # Нужно чтобы получить и обработать все события, которые были в топике до старта, а с latest мы бы не получили "исторические данные"
         'auto.offset.reset': 'earliest',
+        'enable.auto.offset.store': False,  # мы сами будем хранить оффсеты после записи в sink
     }
 
 
@@ -65,12 +66,18 @@ class EventsProcessor:
             committed={p.partition: p.offset for p in committed})
 
     def on_revoke(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
-        say('rebalance.revoked', pod=self.pod_name, partitions=[p.partition for p in partitions])
-        # TODO(студент): при ребалансе перед отдачей партиций уже обработанные
-        #   оффсеты должны быть закоммичены (часть 3).
+        try:
+            self.consumer.commit(asynchronous=False) # синхронный коммит, чтобы не потерять обработанные оффсеты
+        except KafkaException as err:
+            if err.args[0].code() != KafkaError._NO_OFFSET: # _NO_OFFSET не ошибка, это потому что нечего коммитить
+                say('consumer.commit_failed', pod=self.pod_name, error=str(err),
+                    offsets={p.partition: p.offset for p in partitions})
+        finally:
+            say('rebalance.revoked', pod=self.pod_name, partitions=[p.partition for p in partitions])
 
     def on_lost(self, consumer: Consumer, partitions: list[TopicPartition]) -> None:
         # Партиции отобраны без нормального ребаланса (например, сессия истекла).
+        # - commit не делаем потому что сессия уже потеряна
         say('rebalance.lost', pod=self.pod_name, partitions=[p.partition for p in partitions])
 
     # --- результат коммита ------------------------------------------------------
@@ -103,7 +110,8 @@ class EventsProcessor:
         if not inserted:
             self.duplicates += 1
 
-        self.consumer.commit(message=msg, asynchronous=True) # указываю явно.
+        self.consumer.store_offsets(message=msg)
+        self.consumer.commit()
 
         self.processed += 1
         self.last_offsets[msg.partition()] = msg.offset()
