@@ -1,7 +1,7 @@
 """Под-консьюмер группы events-processor: читает events, «обрабатывает» и пишет в sink."""
 import time
 
-from confluent_kafka import Consumer, Message, TopicPartition
+from confluent_kafka import Consumer, KafkaError, Message, TopicPartition
 
 from .common import StopFlag, env_int, env_str, say
 from .events import Event, PoisonEventError
@@ -41,7 +41,11 @@ class EventsProcessor:
         self.delay_ms = env_int('PROCESSING_DELAY_MS', 50)
         self.max_attempts = env_int('MAX_ATTEMPTS', 3)
         bootstrap = env_str('KAFKA_BOOTSTRAP')
-        self.consumer = Consumer(consumer_config(bootstrap, env_str('GROUP_ID'), self.pod_name))
+
+        config = consumer_config(bootstrap, env_str('GROUP_ID'), self.pod_name)
+        config['on_commit'] = self.on_commit
+
+        self.consumer = Consumer(config)
         self.sink = Sink(env_str('DATABASE_URL'))
         # TODO(студент): для отправки ядовитых событий в DLT понадобится продюсер.
         self.dlt_producer = None
@@ -69,6 +73,16 @@ class EventsProcessor:
         # Партиции отобраны без нормального ребаланса (например, сессия истекла).
         say('rebalance.lost', pod=self.pod_name, partitions=[p.partition for p in partitions])
 
+    # --- результат коммита ------------------------------------------------------
+    def on_commit(self, err: KafkaError | None, partitions: list[TopicPartition]) -> None:
+        if err is None and not any(p.error for p in partitions):
+            return # успешный коммит, ничего не логируем?
+
+        say('consumer.commit_failed', pod=self.pod_name,
+            error=str(err) if err is not None else None,
+            offsets={p.partition: p.offset for p in partitions},
+            partition_errors={p.partition: str(p.error) for p in partitions if p.error})
+
     # --- обработка одного сообщения ----------------------------------------------
     def handle(self, msg: Message) -> None:
         event = Event.from_json(msg.value())
@@ -89,7 +103,7 @@ class EventsProcessor:
         if not inserted:
             self.duplicates += 1
 
-        # TODO(студент): коммит оффсета после успешной записи в sink (часть 3).
+        self.consumer.commit(message=msg, asynchronous=True) # указываю явно.
 
         self.processed += 1
         self.last_offsets[msg.partition()] = msg.offset()

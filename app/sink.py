@@ -27,20 +27,17 @@ class Sink:
 
         Возвращает True, если запись добавлена, и False, если это дубль.
         """
-        # TODO(студент): дедупликация (часть 3).
-        #   Запись должна быть идемпотентной по event_id, а отброшенные дубли
-        #   нужно считать отдельным счётчиком. Сейчас повторная доставка
-        #   просто добавит вторую строку.
         e = record.event
-        self.conn.execute(
+        cur = self.conn.execute(
             '''INSERT INTO processed_events
                    (event_id, user_id, seq, type, consumer_pod,
                     topic, kafka_partition, kafka_offset, produced_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)''',
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (event_id) DO NOTHING''',
             (e.event_id, e.user_id, e.seq, e.type, record.consumer_pod,
              record.topic, record.partition, record.offset, e.produced_at),
         )
-        return True
+
+        return cur.rowcount == 1
 
     def close(self) -> None:
         self.conn.close()

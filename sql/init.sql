@@ -18,7 +18,4 @@ CREATE TABLE IF NOT EXISTS processed_events (
 
 CREATE INDEX IF NOT EXISTS processed_events_user_seq ON processed_events (user_id, seq);
 
--- TODO(студент): дедупликация.
---   Запись должна быть идемпотентной по event_id, а число отброшенных дублей
---   (попыток записать уже существующий event_id) нужно считать отдельным счётчиком.
---   Решите, какое ограничение добавить в схему и где хранить счётчик.
+CREATE UNIQUE INDEX IF NOT EXISTS processed_events_event_id ON processed_events (event_id);
