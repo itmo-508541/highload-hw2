@@ -32,12 +32,17 @@ class Sink:
             '''INSERT INTO processed_events
                    (event_id, user_id, seq, type, consumer_pod,
                     topic, kafka_partition, kafka_offset, produced_at)
-               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (event_id) DO NOTHING''',
+               VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (event_id) DO UPDATE
+                   SET deduplicates = processed_events.deduplicates + 1
+               RETURNING deduplicates''',
             (e.event_id, e.user_id, e.seq, e.type, record.consumer_pod,
              record.topic, record.partition, record.offset, e.produced_at),
         )
 
-        return cur.rowcount == 1
+        # rowcount здесь не поможет: и вставка, и UPDATE дают 1. Поэтому RETURNING:
+        # 0 — строка только что вставлена, больше 0 — event_id уже был, это дубль.
+        return cur.fetchone()[0] == 0
 
     def close(self) -> None:
         self.conn.close()
