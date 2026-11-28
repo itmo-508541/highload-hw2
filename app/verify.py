@@ -83,28 +83,56 @@ def load_dlt(bootstrap: str, topic: str) -> list[DltRecord]:
 
 
 # --- проверки ----------------------------------------------------------------------
-# TODO(студент): реализуйте три проверки (часть 4). Каждая возвращает число
-#   и (по желанию) печатает подробности. Сигнатуры можно менять.
 
-def check_gaps(rows: list[SinkRow], dlt: list[DltRecord]) -> int | None:
+def check_gaps(rows: list[SinkRow], dlt: list[DltRecord]) -> int:
     """Для каждого user_id в seq нет пропусков.
 
     Событие с seq, отсутствующим в sink, не считается потерянным, если оно есть в DLT.
     Вернуть число потерянных событий.
     """
-    return None
+    # Множество, а не счётчик: событие, попавшее в DLT дважды (kill -9 между отправкой в DLT и коммитом), должно учитываться один раз.
+    seen: dict[str, set[int]] = defaultdict(set)
+    for row in rows:
+        seen[row.user_id].add(row.seq)
+
+    # не json
+    unparsed = 0
+    for record in dlt:
+        if record.event is None:
+            unparsed += 1
+            continue
+        seen[record.event['user_id']].add(record.event['seq'])
+    if unparsed:
+        print(f'  warning: {unparsed} DLT records are not JSON, skipped')
+
+    # потерянные
+    lost = 0
+    for seqs in seen.values():
+        lost += max(seqs) - len(seqs)
+
+    return lost
 
 
-def count_deduplicated(dsn: str) -> int | None:
+def count_deduplicated(dsn: str) -> int:
     """Сколько повторных доставок было отброшено дедупликацией."""
-    return None
+    with psycopg.connect(dsn) as conn:
+        return conn.execute('SELECT COALESCE(SUM(deduplicates), 0) FROM processed_events').fetchone()[0]
 
 
-def count_order_violations(rows: list[SinkRow]) -> int | None:
+def count_order_violations(rows: list[SinkRow]) -> int:
     """Сколько раз для одного user_id событие с меньшим seq было записано
     в sink позже события с большим seq. rows отсортированы по write_id.
     """
-    return None
+    # считаем seq одного user_id с номером меньшим, чем уже было записано.
+    max_seq: dict[str, int] = {}
+    violations = 0
+    for row in rows:
+        if row.seq < max_seq.get(row.user_id, 0):
+            violations += 1
+        else:
+            max_seq[row.user_id] = row.seq
+
+    return violations
 
 
 # --- вывод -------------------------------------------------------------------------
