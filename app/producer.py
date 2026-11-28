@@ -16,10 +16,10 @@ class Stats:
         self.failed = 0       # окончательная ошибка доставки
 
 
-def producer_config(bootstrap: str) -> dict:
+def producer_config(bootstrap: str, client_id: str) -> dict:
     return {
         'bootstrap.servers': bootstrap,
-        'client.id': f'producer-{env_int("PRODUCER_ID")}',
+        'client.id': client_id,
         # сообщение дойдёт до всех реплик из ISR.
         # платим временем ожидания подтверждения от всех реплик.
         'acks': 'all',
@@ -94,7 +94,7 @@ def run() -> None:
                                poison_rate=env_float('POISON_RATE', 0.02))
 
     stats = Stats()
-    producer = Producer(producer_config(bootstrap))
+    producer = Producer(producer_config(bootstrap, f'producer-{env_int("PRODUCER_ID")}'))
     on_delivery = make_delivery_callback(stats)
     say('producer.started', topic=topic, key_mode=key_mode, events_per_sec=rate,
         users=generator.user_ids[:3] + ['...'])

@@ -67,6 +67,7 @@ x-producer-env: &producer-env
 
 x-consumer: &consumer
   <<: *app
+  restart: on-failure
 
 x-consumer-env: &consumer-env
   <<: *app-env

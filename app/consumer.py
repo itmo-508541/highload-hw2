@@ -1,10 +1,11 @@
 """Под-консьюмер группы events-processor: читает events, «обрабатывает» и пишет в sink."""
 import time
 
-from confluent_kafka import Consumer, KafkaError, KafkaException, Message, TopicPartition
+from confluent_kafka import Consumer, KafkaError, KafkaException, Message, TopicPartition, Producer
 
 from .common import StopFlag, env_int, env_str, say
 from .events import Event, PoisonEventError
+from .producer import producer_config, make_delivery_callback, Stats
 from .sink import ProcessedRecord, Sink
 
 STATS_EVERY_SEC = 5.0
@@ -48,13 +49,13 @@ class EventsProcessor:
 
         self.consumer = Consumer(config)
         self.sink = Sink(env_str('DATABASE_URL'))
-        # TODO(студент): для отправки ядовитых событий в DLT понадобится продюсер.
-        self.dlt_producer = None
+        self.dlt_producer = Producer(producer_config(bootstrap, f'{self.pod_name}-dlt'))
         # Наблюдаемость: первое сообщение каждой партиции после назначения
         # показывает, с какого оффсета возобновилась обработка.
         self.first_after_assign: set[int] = set()
         self.processed = 0
         self.duplicates = 0
+        self.dlt_sent = 0
         self.last_offsets: dict[int, int] = {}
 
     # --- ребаланс --------------------------------------------------------------
@@ -98,23 +99,68 @@ class EventsProcessor:
             say('consumer.resumed', pod=self.pod_name, partition=msg.partition(),
                 offset=msg.offset(), user_id=event.user_id, seq=event.seq)
 
-        # TODO(студент): повторы и dead letter topic (часть 3).
-        #   Сейчас ядовитое событие роняет под. Нужно: не более MAX_ATTEMPTS попыток,
-        #   затем отправить событие в DLT (в заголовках — причина ошибки и исходные
-        #   topic/partition/offset) и закоммитить оффсет, чтобы партиция не стояла.
-        process(event, self.delay_ms)
+        attempts = self.max_attempts
+        last_error: Exception | None = None
+        while attempts > 0:
+            try:
+                process(event, self.delay_ms)
+            except PoisonEventError as err:
+                last_error = err
+                attempts -= 1
+                say('consumer.attempt_failed', pod=self.pod_name, event_id=event.event_id,
+                    partition=msg.partition(), offset=msg.offset(),
+                    attempt=self.max_attempts - attempts, error=str(err))
+                continue
 
-        inserted = self.sink.write(ProcessedRecord(event=event, consumer_pod=self.pod_name,
-                                                   topic=msg.topic(), partition=msg.partition(),
-                                                   offset=msg.offset()))
-        if not inserted:
-            self.duplicates += 1
+            # валидные события, падающие внутри sink.write не должны попадать в DLT
+            inserted = self.sink.write(ProcessedRecord(event=event, consumer_pod=self.pod_name,
+                                                       topic=msg.topic(), partition=msg.partition(),
+                                                       offset=msg.offset()))
+            if not inserted:
+                self.duplicates += 1
 
-        self.consumer.store_offsets(message=msg)
-        self.consumer.commit()
+            self.consumer.store_offsets(message=msg)
+            self.consumer.commit()
 
-        self.processed += 1
-        self.last_offsets[msg.partition()] = msg.offset()
+            self.processed += 1
+            self.last_offsets[msg.partition()] = msg.offset()
+            break
+
+        if attempts == 0:
+            self.send_to_dlt(msg, event, last_error)  # при неудаче бросает исключение, коммита не будет
+
+            self.consumer.store_offsets(message=msg)
+            self.consumer.commit()
+
+            self.dlt_sent += 1
+            self.last_offsets[msg.partition()] = msg.offset()
+
+    def send_to_dlt(self, msg: Message, event: Event, error: Exception) -> None:
+        """Отправить событие в DLT и дождаться подтверждения брокера."""
+
+        # Значения заголовков — только строки или байты, числа переводим в строку.
+        headers = {
+            'error': f'{type(error).__name__}: {error}',
+            'original.topic': msg.topic(),
+            'original.partition': str(msg.partition()),
+            'original.offset': str(msg.offset()),
+            'attempts': str(self.max_attempts),
+            'consumer.pod': self.pod_name,
+        }
+        stats = Stats()
+        self.dlt_producer.produce(self.dlt_topic, key=msg.key(), value=msg.value(),
+                                  headers=headers, on_delivery=make_delivery_callback(stats))
+        self.dlt_producer.flush(5)
+
+        if stats.delivered != 1:
+            say('consumer.dlt_failed', pod=self.pod_name, event_id=event.event_id,
+                partition=msg.partition(), offset=msg.offset(), failed=stats.failed)
+
+            raise Exception(f'Event {event.event_id} was not delivered to DLT')
+
+        say('consumer.dlt', pod=self.pod_name, event_id=event.event_id,
+            user_id=event.user_id, seq=event.seq,
+            partition=msg.partition(), offset=msg.offset(), error=headers['error'])
 
     # --- главный цикл ------------------------------------------------------------
     def run(self) -> None:
@@ -133,12 +179,12 @@ class EventsProcessor:
                         self.handle(msg)
                 if time.monotonic() >= next_stats:
                     say('consumer.stats', pod=self.pod_name, processed=self.processed,
-                        duplicates=self.duplicates, last_offsets=self.last_offsets)
+                        duplicates=self.duplicates, dlt=self.dlt_sent, last_offsets=self.last_offsets)
                     next_stats = time.monotonic() + STATS_EVERY_SEC
         finally:
             # close() выходит из группы штатно: остальные поды получают партиции сразу,
             # не дожидаясь session.timeout.ms (в отличие от kill -9).
-            say('consumer.stopping', pod=self.pod_name, processed=self.processed)
+            say('consumer.stopping', pod=self.pod_name, processed=self.processed, dlt=self.dlt_sent)
             self.consumer.close()
             self.sink.close()
 
